@@ -1,6 +1,7 @@
 package org.zkaleejoo.grave;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
@@ -29,17 +30,22 @@ import java.util.*;
 import org.bukkit.NamespacedKey;
 import org.bukkit.Registry;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class GraveManager {
 
+    private static final long HOLOGRAM_SPAWN_RETRY_BACKOFF_MILLIS = 10_000L;
+
     private final MaxGraves plugin;
     private final NamespacedKeySet keys;
-    private final Map<UUID, Grave> gravesById = new HashMap<>();
+    private final Map<UUID, Grave> gravesById = new ConcurrentHashMap<>();
     private final Map<UUID, Set<UUID>> gravesByPlayer = new HashMap<>();
     private final Map<GraveBlockKey, Grave> gravesByBlock = new ConcurrentHashMap<>();
+    private final GraveChunkIndex gravesByChunk = new GraveChunkIndex();
     private final Map<UUID, ScheduledTask> removalTasks = new HashMap<>();
-    private final Map<UUID, List<ArmorStand>> hologramEntitiesByGrave = new HashMap<>();
-    private final Map<UUID, ScheduledTask> hologramTasks = new HashMap<>();
+    private final Map<UUID, HologramInstance> hologramStates = new ConcurrentHashMap<>();
+    private final Map<UUID, ScheduledTask> hologramTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> hologramSpawnRetryAfterMillis = new ConcurrentHashMap<>();
     private final Map<UUID, ScheduledTask> particleTasks = new HashMap<>();
     private final Map<UUID, Inventory> graveChestInventories = new HashMap<>();
     private final Map<UUID, PendingGraveTeleport> pendingTeleportsByPlayer = new HashMap<>();
@@ -297,15 +303,20 @@ public class GraveManager {
     }
 
     private boolean teleportOwnerToGrave(Player player, Grave grave) {
+        Location liveLocation = resolveLoadedLocation(grave);
         if (!grave.getOwner().equals(player.getUniqueId())
-                || grave.getLocation().getWorld() == null
+                || liveLocation == null
                 || isTeleportCooldownActive(grave)) {
             return false;
         }
 
-        Location destination = grave.getLocation().clone().add(0.5D, 1D, 0.5D);
+        Location destination = liveLocation.clone().add(0.5D, 1D, 0.5D);
         player.teleportAsync(destination).thenAccept(success -> {
-            if (success && teleportFeedbackGate.shouldAnnounce(player.getUniqueId(), grave.getId(),
+            if (!success) {
+                return;
+            }
+            ensureHologram(grave);
+            if (teleportFeedbackGate.shouldAnnounce(player.getUniqueId(), grave.getId(),
                     System.currentTimeMillis())) {
                 player.sendMessage(MessageUtils.getColoredMessage(
                         plugin.getConfigManager().getPrefix() + plugin.getConfigManager().getMsgLocatorUsed()));
@@ -315,7 +326,7 @@ public class GraveManager {
     }
 
     public GraveTeleportResult requestOwnerTeleportToGrave(Player player, Grave grave) {
-        if (!grave.getOwner().equals(player.getUniqueId()) || grave.getLocation().getWorld() == null) {
+        if (!grave.getOwner().equals(player.getUniqueId()) || resolveLoadedLocation(grave) == null) {
             return GraveTeleportResult.UNAVAILABLE;
         }
 
@@ -531,6 +542,8 @@ public class GraveManager {
     public void clearAll() {
         cancelAllPendingTeleports(false);
         new HashSet<>(gravesById.keySet()).forEach(this::removeGrave);
+        gravesByChunk.clear();
+        hologramSpawnRetryAfterMillis.clear();
         teleportFeedbackGate.clear();
         if (teleportCooldown != null) {
             teleportCooldown.clear();
@@ -634,7 +647,10 @@ public class GraveManager {
         closeAndRemoveChestInventory(graveId);
         cancelPendingTeleportsForGrave(graveId);
 
-        Location location = grave.getLocation();
+        Location location = resolveLoadedLocation(grave);
+        if (location == null) {
+            return;
+        }
         Block block = location.getBlock();
         Material markerMaterial = grave.getMarkerType().getMaterial();
         try {
@@ -690,9 +706,79 @@ public class GraveManager {
         removalTasks.put(grave.getId(), task);
     }
 
-    private void refreshAllHolograms() {
-        for (UUID graveId : new HashSet<>(hologramEntitiesByGrave.keySet())) {
+    public void handleChunkLoaded(Chunk chunk) {
+        if (chunk == null || !hologramEnabled || hologramLines.isEmpty() || gravesByChunk.isEmpty()) {
+            return;
+        }
+
+        Set<UUID> graveIds = gravesByChunk.getGravesInChunk(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
+        if (graveIds.isEmpty()) {
+            return;
+        }
+
+        for (UUID graveId : graveIds) {
+            Grave grave = gravesById.get(graveId);
+            if (grave != null) {
+                ensureHologram(grave);
+            }
+        }
+    }
+
+    public void handleChunkUnloaded(Chunk chunk) {
+        if (chunk == null || gravesByChunk.isEmpty()) {
+            return;
+        }
+
+        Set<UUID> graveIds = gravesByChunk.getGravesInChunk(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
+        if (graveIds.isEmpty()) {
+            return;
+        }
+
+        for (UUID graveId : graveIds) {
+            despawnHologramEntities(graveId);
+        }
+    }
+
+    public void handleWorldLoaded(World world) {
+        if (world == null || !hologramEnabled || hologramLines.isEmpty() || gravesByChunk.isEmpty()) {
+            return;
+        }
+
+        Set<UUID> graveIds = gravesByChunk.getGravesInWorld(world.getUID());
+        if (graveIds.isEmpty()) {
+            return;
+        }
+
+        for (UUID graveId : graveIds) {
+            Grave grave = gravesById.get(graveId);
+            if (grave != null) {
+                ensureHologram(grave);
+            }
+        }
+    }
+
+    public void handleWorldUnloaded(World world) {
+        if (world == null || gravesByChunk.isEmpty()) {
+            return;
+        }
+
+        Set<UUID> graveIds = gravesByChunk.getGravesInWorld(world.getUID());
+        if (graveIds.isEmpty()) {
+            return;
+        }
+
+        for (UUID graveId : graveIds) {
             removeHologram(graveId);
+        }
+    }
+
+    private void refreshAllHolograms() {
+        Set<UUID> trackedIds = new HashSet<>(hologramStates.keySet());
+        trackedIds.addAll(hologramTasks.keySet());
+        for (UUID graveId : trackedIds) {
+            if (!gravesById.containsKey(graveId)) {
+                removeHologram(graveId);
+            }
         }
 
         for (Grave grave : gravesById.values()) {
@@ -717,8 +803,8 @@ public class GraveManager {
             return;
         }
 
-        Location marker = grave.getLocation();
-        if (!effectsEnabled || marker.getWorld() == null) {
+        Location marker = resolveLoadedLocation(grave);
+        if (!effectsEnabled || marker == null) {
             return;
         }
 
@@ -733,12 +819,12 @@ public class GraveManager {
 
                     @Override
                     public void run() {
-                        if (!center.isWorldLoaded()) {
+                        World world = resolveLoadedWorld(grave);
+                        if (world == null || !world.isChunkLoaded(chunkX, chunkZ)) {
                             return;
                         }
-                        World world = center.getWorld();
-                        if (!world.isChunkLoaded(chunkX, chunkZ)) {
-                            return;
+                        if (center.getWorld() != world) {
+                            center.setWorld(world);
                         }
 
                         double x = center.getX() + (Math.cos(angle) * effectsSpiralRadius);
@@ -772,84 +858,231 @@ public class GraveManager {
         particleTasks.put(graveId, particleTask);
     }
 
-    @SuppressWarnings("null")
-    private void createOrUpdateHologram(Grave grave) {
-        removeHologram(grave.getId());
-
+    private void ensureHologram(Grave grave) {
         if (!hologramEnabled || hologramLines.isEmpty()) {
             return;
         }
 
-        if (grave.getLocation().getWorld() == null) {
+        UUID graveId = grave.getId();
+        if (!hologramTasks.containsKey(graveId)) {
+            createOrUpdateHologram(grave);
             return;
         }
 
-        UUID graveId = grave.getId();
-        Location graveLocation = grave.getLocation();
+        Location graveLocation = resolveLoadedLocation(grave);
+        if (graveLocation == null || !plugin.isEnabled()) {
+            return;
+        }
 
-        plugin.getSchedulerAdapter().runAtLocation(graveLocation, () -> {
-            if (!gravesById.containsKey(graveId) || !hologramEnabled || hologramEntitiesByGrave.containsKey(graveId)) {
+        plugin.getSchedulerAdapter().runAtLocation(graveLocation, () -> syncHologram(graveId, true));
+    }
+
+    private void createOrUpdateHologram(Grave grave) {
+        UUID graveId = grave.getId();
+        hologramSpawnRetryAfterMillis.remove(graveId);
+        cancelHologramTask(graveId);
+
+        Location graveLocation = resolveLoadedLocation(grave);
+        if (!hologramEnabled || hologramLines.isEmpty() || graveLocation == null) {
+            removeHologramAtLocationOrNow(graveId, graveLocation);
+            return;
+        }
+
+        if (!plugin.isEnabled()) {
+            despawnHologramEntities(graveId);
+            return;
+        }
+
+        AtomicBoolean forceRecreate = new AtomicBoolean(true);
+        ScheduledTask task = plugin.getSchedulerAdapter().runAtLocationTimer(graveLocation, () -> {
+            boolean recreate = forceRecreate.compareAndSet(true, false);
+            if (recreate) {
+                despawnHologramEntities(graveId);
+            }
+            syncHologram(graveId, recreate);
+        }, 1L, hologramUpdateIntervalTicks);
+
+        ScheduledTask previous = hologramTasks.put(graveId, task);
+        if (previous != null) {
+            previous.cancel();
+        }
+    }
+
+    private void syncHologram(UUID graveId, boolean ignoreRetryBackoff) {
+        Grave activeGrave = gravesById.get(graveId);
+        if (activeGrave == null || !hologramEnabled || hologramLines.isEmpty()) {
+            removeHologram(graveId);
+            return;
+        }
+
+        Location liveLocation = resolveLoadedLocation(activeGrave);
+        if (!isChunkEntitiesLoaded(liveLocation)) {
+            despawnHologramEntities(graveId);
+            return;
+        }
+
+        HologramInstance existing = hologramStates.get(graveId);
+        if (isHologramValid(existing)) {
+            existing.countdown().run();
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        Long retryAfter = hologramSpawnRetryAfterMillis.get(graveId);
+        if (!ignoreRetryBackoff && retryAfter != null && now < retryAfter) {
+            return;
+        }
+
+        despawnHologramEntities(graveId);
+        spawnHologramEntities(activeGrave, liveLocation);
+    }
+
+    @SuppressWarnings("null")
+    private void spawnHologramEntities(Grave grave, Location graveLocation) {
+        UUID graveId = grave.getId();
+        List<String> lines = this.hologramLines;
+        if (lines.isEmpty()) {
+            return;
+        }
+
+        Location hologramAnchor = graveLocation.getBlock().getLocation().add(0.5D, 0.0D, 0.5D);
+        List<ArmorStand> stands = new ArrayList<>(lines.size());
+        GraveHologramCountdown countdown = new GraveHologramCountdown(grave.getDespawnAtMillis());
+
+        for (int lineIndex = 0; lineIndex < lines.size(); lineIndex++) {
+            Location lineLocation = hologramAnchor.clone().add(
+                    0.0D,
+                    hologramBaseHeight + ((lines.size() - 1 - lineIndex) * hologramLineSpacing),
+                    0.0D);
+
+            ArmorStand stand = lineLocation.getWorld().spawn(lineLocation, ArmorStand.class, spawned -> {
+                spawned.setInvisible(true);
+                spawned.setInvulnerable(true);
+                spawned.setMarker(true);
+                spawned.setGravity(false);
+                spawned.setSilent(true);
+                spawned.setCollidable(false);
+                spawned.setCanPickupItems(false);
+                spawned.setCustomNameVisible(true);
+                spawned.setPersistent(false);
+            });
+
+            if (!GraveHologramCountdown.isStandValid(stand)) {
+                removeStands(stands);
+                hologramSpawnRetryAfterMillis.put(graveId,
+                        System.currentTimeMillis() + HOLOGRAM_SPAWN_RETRY_BACKOFF_MILLIS);
                 return;
             }
 
-            Location hologramAnchor = graveLocation.getBlock().getLocation().add(0.5D, 0.0D, 0.5D);
+            countdown.addLine(stand, resolveHologramTemplate(grave, graveLocation, lines.get(lineIndex)));
+            stands.add(stand);
+        }
 
-            List<ArmorStand> stands = new ArrayList<>();
-            GraveHologramCountdown countdown = new GraveHologramCountdown(grave.getDespawnAtMillis());
-            for (int lineIndex = 0; lineIndex < hologramLines.size(); lineIndex++) {
-                Location lineLocation = hologramAnchor.clone().add(
-                        0.0D,
-                        hologramBaseHeight + ((hologramLines.size() - 1 - lineIndex) * hologramLineSpacing),
-                        0.0D);
+        hologramSpawnRetryAfterMillis.remove(graveId);
+        countdown.initialize();
+        hologramStates.put(graveId, new HologramInstance(stands, countdown));
+    }
 
-                @SuppressWarnings("null")
-                ArmorStand stand = lineLocation.getWorld().spawn(lineLocation, ArmorStand.class, spawned -> {
-                    spawned.setInvisible(true);
-                    spawned.setInvulnerable(true);
-                    spawned.setMarker(true);
-                    spawned.setGravity(false);
-                    spawned.setSilent(true);
-                    spawned.setCollidable(false);
-                    spawned.setCanPickupItems(false);
-                    spawned.setCustomNameVisible(true);
-                    spawned.setPersistent(false);
-                });
+    private boolean isHologramValid(HologramInstance instance) {
+        if (instance == null || instance.stands().isEmpty() || instance.stands().size() != hologramLines.size()) {
+            return false;
+        }
 
-                countdown.addLine(stand, resolveHologramTemplate(grave, graveLocation, hologramLines.get(lineIndex)));
-                stands.add(stand);
-            }
-
-            hologramEntitiesByGrave.put(graveId, stands);
-
-            if (countdown.hasTimedLines()) {
-                countdown.run();
-                ScheduledTask task = plugin.getSchedulerAdapter().runAtLocationTimer(graveLocation, countdown,
-                        hologramUpdateIntervalTicks, hologramUpdateIntervalTicks);
-                hologramTasks.put(graveId, task);
-            }
-        });
+        return !instance.countdown().hasInvalidStand();
     }
 
     private void removeHologram(UUID graveId) {
+        hologramSpawnRetryAfterMillis.remove(graveId);
+        cancelHologramTask(graveId);
+        despawnHologramEntities(graveId);
+    }
+
+    private void removeHologramAtLocationOrNow(UUID graveId, Location location) {
+        hologramSpawnRetryAfterMillis.remove(graveId);
+        cancelHologramTask(graveId);
+        if (location != null && plugin.isEnabled()) {
+            plugin.getSchedulerAdapter().runAtLocation(location, () -> despawnHologramEntities(graveId));
+            return;
+        }
+        despawnHologramEntities(graveId);
+    }
+
+    private void cancelHologramTask(UUID graveId) {
         ScheduledTask hologramTask = hologramTasks.remove(graveId);
         if (hologramTask != null) {
             hologramTask.cancel();
         }
+    }
 
-        List<ArmorStand> stands = hologramEntitiesByGrave.remove(graveId);
-        if (stands == null) {
+    private void despawnHologramEntities(UUID graveId) {
+        HologramInstance instance = hologramStates.remove(graveId);
+        if (instance == null) {
             return;
         }
 
+        removeStands(instance.stands());
+    }
+
+    private void removeStands(List<ArmorStand> stands) {
         for (ArmorStand stand : stands) {
             try {
-                if (!stand.isDead()) {
+                if (GraveHologramCountdown.isStandValid(stand)) {
                     stand.remove();
                 }
             } catch (Exception ignored) {
                 // Entity removal may fail during shutdown or from wrong region thread in Folia
             }
         }
+    }
+
+    private World resolveLoadedWorld(Grave grave) {
+        Location location = grave.getLocation();
+        if (location.isWorldLoaded()) {
+            return location.getWorld();
+        }
+
+        if (grave.getWorldId() != null) {
+            World worldById = Bukkit.getWorld(grave.getWorldId());
+            if (worldById != null) {
+                return worldById;
+            }
+        }
+
+        if (grave.getWorldName() != null) {
+            return Bukkit.getWorld(grave.getWorldName());
+        }
+
+        return null;
+    }
+
+    private Location resolveLoadedLocation(Grave grave) {
+        World world = resolveLoadedWorld(grave);
+        if (world == null) {
+            return null;
+        }
+
+        Location location = grave.getLocation();
+        if (location.getWorld() == world) {
+            return location;
+        }
+
+        return new Location(world, location.getX(), location.getY(), location.getZ(),
+                location.getYaw(), location.getPitch());
+    }
+
+    private boolean isChunkEntitiesLoaded(Location location) {
+        if (location == null || !location.isWorldLoaded()) {
+            return false;
+        }
+
+        World world = location.getWorld();
+        int chunkX = location.getBlockX() >> 4;
+        int chunkZ = location.getBlockZ() >> 4;
+        if (!world.isChunkLoaded(chunkX, chunkZ)) {
+            return false;
+        }
+
+        return world.getChunkAt(chunkX, chunkZ).isEntitiesLoaded();
     }
 
     private void removeEffects(UUID graveId) {
@@ -1037,11 +1270,36 @@ public class GraveManager {
     }
 
     private void indexGraveBlocks(Grave grave) {
-        gravesByBlock.put(toBlockKey(grave.getLocation()), grave);
+        GraveBlockKey key = toBlockKey(grave);
+        if (key == null) {
+            return;
+        }
+        gravesByBlock.put(key, grave);
+        gravesByChunk.index(grave.getId(), key.worldId(), key.x(), key.z());
     }
 
     private void deindexGraveBlocks(Grave grave) {
-        gravesByBlock.remove(toBlockKey(grave.getLocation()));
+        GraveBlockKey key = toBlockKey(grave);
+        if (key != null) {
+            gravesByBlock.remove(key);
+        }
+        gravesByChunk.remove(grave.getId());
+    }
+
+    private GraveBlockKey toBlockKey(Grave grave) {
+        Location location = grave.getLocation();
+        UUID worldId = grave.getWorldId();
+        if (worldId == null && location.getWorld() != null) {
+            worldId = location.getWorld().getUID();
+        }
+        if (worldId == null) {
+            return null;
+        }
+        return new GraveBlockKey(
+                worldId,
+                location.getBlockX(),
+                location.getBlockY(),
+                location.getBlockZ());
     }
 
     private GraveBlockKey toBlockKey(Location location) {
@@ -1053,6 +1311,9 @@ public class GraveManager {
     }
 
     private record GraveBlockKey(UUID worldId, int x, int y, int z) {
+    }
+
+    private record HologramInstance(List<ArmorStand> stands, GraveHologramCountdown countdown) {
     }
 
     private record PendingGraveTeleport(UUID graveId, ScheduledTask task) {

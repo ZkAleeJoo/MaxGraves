@@ -2,6 +2,7 @@ package org.zkaleejoo.grave;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 
@@ -15,6 +16,8 @@ public class Grave {
     private final UUID id;
     private final UUID owner;
     private final Location location;
+    private final UUID worldId;
+    private final String worldName;
     private final List<ItemStack> items;
     private final int exp;
     private final String ownerName;
@@ -32,6 +35,9 @@ public class Grave {
         this.ownerLevel = ownerLevel;
         this.killerName = killerName;
         this.location = location;
+        World world = location != null ? location.getWorld() : null;
+        this.worldId = world != null ? world.getUID() : null;
+        this.worldName = world != null ? world.getName() : null;
         this.items = new ArrayList<>(items);
         this.exp = exp;
         this.despawnAtMillis = despawnAtMillis;
@@ -49,6 +55,14 @@ public class Grave {
 
     public Location getLocation() {
         return location.clone();
+    }
+
+    public UUID getWorldId() {
+        return worldId;
+    }
+
+    public String getWorldName() {
+        return worldName;
     }
 
     public List<ItemStack> getItems() {
