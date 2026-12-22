@@ -3,7 +3,7 @@
   <p>
     <img src="https://img.shields.io/badge/version-3.1.0-blue" alt="Version">
     <img src="https://img.shields.io/badge/Java-25+-red" alt="Java">
-    <img src="https://img.shields.io/badge/Paper--Folia-1.21--26.2+-green" alt="Paper-Folia">
+    <img src="https://img.shields.io/badge/Paper--Folia-1.21--26.3+-green" alt="Paper-Folia">
     <img src="https://img.shields.io/badge/bStats-Active-orange" alt="bStats">
     <img src="https://img.shields.io/badge/Modrinth-Available-brightgreen" alt="Modrinth">
     <img src="https://img.shields.io/badge/Languages-EN_|_ES-blue" alt="Languages">
@@ -62,7 +62,7 @@ MaxGraves is an advanced, lightweight, and high-performance death grave and inve
 | Requirement | Supported Version | Details |
 | :--- | :--- | :--- |
 | **Java** | **Java 25+** | Strictly required by the plugin's compiler release and bytecode target. |
-| **Server Software** | **Paper 1.21 – 26.2+** | Fully compatible with PaperMC, Purpur, and **Folia**. |
+| **Server Software** | **Paper 1.21 – 26.3+** | Fully compatible with PaperMC, Purpur, and **Folia**. |
 | **Spigot** | Partial | Compatible only if the runtime environment supplies modern Paper/Adventure APIs. |
 
 ### Step-by-Step Installation
