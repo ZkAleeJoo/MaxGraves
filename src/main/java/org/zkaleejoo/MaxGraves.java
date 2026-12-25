@@ -1,5 +1,8 @@
 package org.zkaleejoo;
 
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.logging.Level;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.zkaleejoo.scheduler.ScheduledTask;
@@ -13,6 +16,8 @@ import org.zkaleejoo.config.MainConfigManager;
 import org.zkaleejoo.grave.GraveManager;
 import org.zkaleejoo.listeners.GraveListener;
 import org.zkaleejoo.listeners.PlayerJoinListener;
+import org.zkaleejoo.storage.GraveStorage;
+import org.zkaleejoo.storage.SqliteGraveStorage;
 import org.zkaleejoo.utils.MessageUtils;
 import org.zkaleejoo.utils.UpdateChecker;
 
@@ -23,6 +28,7 @@ public final class MaxGraves extends JavaPlugin {
     private static final long UPDATE_CHECK_INTERVAL_TICKS = 20L * 60L * 60L * 5L;
 
     private MainConfigManager mainConfigManager;
+    private GraveStorage graveStorage;
     private GraveManager graveManager;
     private InfoMenuManager infoMenuManager;
     private String latestVersion;
@@ -40,7 +46,27 @@ public final class MaxGraves extends JavaPlugin {
 
         mainConfigManager = new MainConfigManager(this);
         syncMetricsState();
-        graveManager = new GraveManager(this);
+
+        Path databasePath = SqliteGraveStorage.resolveDatabasePath(
+                getDataFolder().toPath(),
+                mainConfigManager.getStorageSqliteFile(),
+                getLogger());
+        graveStorage = new SqliteGraveStorage(databasePath, getLogger());
+        try {
+            graveStorage.initialize();
+        } catch (SQLException ex) {
+            getLogger().log(Level.SEVERE,
+                    "Failed to initialize SQLite grave database at " + databasePath
+                            + ". Disabling MaxGraves to protect player inventories.",
+                    ex);
+            graveStorage.close();
+            graveStorage = null;
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+
+        graveManager = new GraveManager(this, graveStorage);
+        graveManager.loadPersistedGraves();
         infoMenuManager = new InfoMenuManager(this);
 
         MainCommand mainCommand = new MainCommand(this);
@@ -81,7 +107,13 @@ public final class MaxGraves extends JavaPlugin {
         }
 
         if (graveManager != null) {
-            graveManager.clearAll();
+            graveManager.shutdown();
+            graveManager = null;
+        }
+
+        if (graveStorage != null) {
+            graveStorage.close();
+            graveStorage = null;
         }
 
         Bukkit.getConsoleSender().sendMessage(

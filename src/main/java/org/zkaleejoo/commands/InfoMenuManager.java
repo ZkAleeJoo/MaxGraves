@@ -383,8 +383,7 @@ public class InfoMenuManager {
 
     private String replaceGravePlaceholders(String text, Grave grave, int index, int page, int pages, int graveCount) {
         String replaced = replaceMenuPlaceholders(text, page, pages, graveCount);
-        String worldName = grave.getLocation().getWorld() != null ? grave.getLocation().getWorld().getName()
-                : "unknown";
+        String worldName = grave.getDisplayWorldName();
         String killer = grave.getKillerName() == null || grave.getKillerName().isBlank()
                 ? plugin.getConfigManager().getMsgHologramUnknownKiller()
                 : grave.getKillerName();

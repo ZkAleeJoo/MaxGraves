@@ -37,6 +37,7 @@ MaxGraves is an advanced, lightweight, and high-performance death grave and inve
 
 ## 1. Main Features
 
+* **Crash-Safe SQLite Persistence:** Automatically persists all active graves, inventories, XP, and pending block cleanups to an embedded SQLite database (`WAL` mode with `synchronous = FULL`), ensuring zero item loss across server restarts or sudden crashes without requiring external database setup.
 * **Secure Death Drop Preservation:** Safely stores all dropped items (hotbar, inventory, off-hand, and equipped armor) and experience levels into a temporary grave block upon death.
 * **Zero-Duplication Protection Engine:** Employs an internal `DeathInventoryReconciler` and `ProcessedDeathInventoryGuard` to prevent item duplication, drop conflicts, or ghost items under laggy server conditions.
 * **Respects `keepInventory`:** Automatically skips grave creation if the world or event has `keepInventory` enabled, or if another plugin preserves inventory on death.
@@ -74,7 +75,7 @@ MaxGraves is an advanced, lightweight, and high-performance death grave and inve
 5. Apply any configuration modifications without restarting by executing `/maxgraves reload` (or `/mg reload`) in-game or via console.
 
 > [!NOTE]
-> MaxGraves operates entirely standalone and does not require external databases or heavy dependencies. Simply drop the `.jar` into your `plugins/` folder and it is ready for production.
+> MaxGraves operates standalone with an embedded SQLite database (`plugins/MaxGraves/data/graves.db`) powered by Paper's built-in SQLite driver — no external database server or extra setup is required.
 
 ---
 
@@ -226,6 +227,9 @@ general:
   update-check: true                  # Check for updates on startup and every 5 hours
   bstats: true                        # Send anonymous usage metrics to bStats
   prefix: "&#8A2BE2&lMaxGraves &8» "  # Prefix prepended to all plugin messages
+
+storage:
+  sqlite-file: "data/graves.db"       # SQLite database file relative to plugins/MaxGraves/
 
 grave:
   despawn-time: 3600                  # Lifetime in seconds before grave disappears (3600 = 1 hour)
@@ -557,9 +561,9 @@ MaxGraves first automatically equips any matching armor and off-hand equipment s
 </details>
 
 <details>
-<summary><b>Does MaxGraves require an external database like MySQL?</b></summary>
+<summary><b>Does MaxGraves require an external database like MySQL? What happens on server crashes or restarts?</b></summary>
 <br>
-No. MaxGraves stores active grave states in memory and binds persistent metadata to blocks and items using Bukkit's native <code>PersistentDataContainer</code> (PDC). No external databases or drivers are required.
+No external database is required. MaxGraves automatically stores all active graves, items, XP, and pending block cleanups in an embedded SQLite database (<code>plugins/MaxGraves/data/graves.db</code>) using WAL mode and immediate write-through commits. Active graves survive server restarts and unexpected crashes, restore missing marker blocks if a chunk rolled back, and automatically clean up expired grave blocks once their chunks load.
 </details>
 
 <details>

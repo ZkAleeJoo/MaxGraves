@@ -1,5 +1,6 @@
 package org.zkaleejoo.grave;
 
+import com.destroystokyo.paper.profile.PlayerProfile;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
@@ -18,9 +19,16 @@ import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 import org.zkaleejoo.scheduler.ScheduledTask;
+import org.zkaleejoo.scheduler.SchedulerAdapterFactory;
+import org.zkaleejoo.storage.GraveItemSerializer;
+import org.zkaleejoo.storage.GraveStorage;
+import org.zkaleejoo.storage.PendingBlockCleanup;
+import org.zkaleejoo.storage.StoredGraveRecord;
 import org.zkaleejoo.MaxGraves;
 import org.zkaleejoo.utils.MessageUtils;
+import java.sql.SQLException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.logging.Level;
 import org.bukkit.Particle;
 import org.bukkit.Sound;
 import org.bukkit.World;
@@ -37,18 +45,23 @@ public class GraveManager {
     private static final long HOLOGRAM_SPAWN_RETRY_BACKOFF_MILLIS = 10_000L;
 
     private final MaxGraves plugin;
+    private final GraveStorage storage;
     private final NamespacedKeySet keys;
     private final Map<UUID, Grave> gravesById = new ConcurrentHashMap<>();
-    private final Map<UUID, Set<UUID>> gravesByPlayer = new HashMap<>();
+    private final Map<UUID, Set<UUID>> gravesByPlayer = new ConcurrentHashMap<>();
     private final Map<GraveBlockKey, Grave> gravesByBlock = new ConcurrentHashMap<>();
     private final GraveChunkIndex gravesByChunk = new GraveChunkIndex();
-    private final Map<UUID, ScheduledTask> removalTasks = new HashMap<>();
+    private final Map<UUID, PendingBlockCleanup> pendingBlockCleanups = new ConcurrentHashMap<>();
+    private final GraveChunkIndex pendingCleanupsByChunk = new GraveChunkIndex();
+    private final Set<UUID> claimingGraves = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, byte[]> lastPersistedItemBlobs = new ConcurrentHashMap<>();
+    private final Map<UUID, ScheduledTask> removalTasks = new ConcurrentHashMap<>();
     private final Map<UUID, HologramInstance> hologramStates = new ConcurrentHashMap<>();
     private final Map<UUID, ScheduledTask> hologramTasks = new ConcurrentHashMap<>();
     private final Map<UUID, Long> hologramSpawnRetryAfterMillis = new ConcurrentHashMap<>();
-    private final Map<UUID, ScheduledTask> particleTasks = new HashMap<>();
-    private final Map<UUID, Inventory> graveChestInventories = new HashMap<>();
-    private final Map<UUID, PendingGraveTeleport> pendingTeleportsByPlayer = new HashMap<>();
+    private final Map<UUID, ScheduledTask> particleTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, Inventory> graveChestInventories = new ConcurrentHashMap<>();
+    private final Map<UUID, PendingGraveTeleport> pendingTeleportsByPlayer = new ConcurrentHashMap<>();
     private final GraveTeleportFeedbackGate teleportFeedbackGate = new GraveTeleportFeedbackGate(750L);
     private GraveTeleportCooldown teleportCooldown;
     private GraveMarkerType graveMarkerType;
@@ -84,15 +97,109 @@ public class GraveManager {
     private Set<String> blacklistedWorlds;
 
     public GraveManager(MaxGraves plugin) {
+        this(plugin, null);
+    }
+
+    public GraveManager(MaxGraves plugin, GraveStorage storage) {
         this.plugin = plugin;
+        this.storage = storage;
         this.keys = new NamespacedKeySet(plugin);
         reloadSettings();
+    }
+
+    public void loadPersistedGraves() {
+        if (storage == null) {
+            return;
+        }
+
+        int restoredCount = 0;
+        int expiredOfflineCount = 0;
+
+        try {
+            for (PendingBlockCleanup cleanup : storage.loadPendingBlockCleanups()) {
+                registerPendingBlockCleanup(cleanup);
+            }
+
+            long now = System.currentTimeMillis();
+            for (StoredGraveRecord record : storage.loadAllGraves()) {
+                World resolvedWorld = resolveWorld(record.worldUuid(), record.worldName());
+                UUID effectiveWorldUuid = resolvedWorld != null ? resolvedWorld.getUID() : record.worldUuid();
+                String effectiveWorldName = resolvedWorld != null ? resolvedWorld.getName() : record.worldName();
+
+                if (record.despawnAtMillis() <= now) {
+                    PendingBlockCleanup cleanup = new PendingBlockCleanup(
+                            record.id(),
+                            effectiveWorldUuid,
+                            effectiveWorldName,
+                            record.blockX(),
+                            record.blockY(),
+                            record.blockZ(),
+                            record.markerType());
+                    storage.moveGraveToPendingCleanupSync(record.id(), cleanup);
+                    registerPendingBlockCleanup(cleanup);
+                    expiredOfflineCount++;
+                    continue;
+                }
+
+                List<ItemStack> items = GraveItemSerializer.deserialize(record.itemsBlob(), plugin.getLogger());
+                Grave grave = new Grave(
+                        record.id(),
+                        record.ownerUuid(),
+                        record.ownerName(),
+                        record.ownerLevel(),
+                        record.killerName(),
+                        resolvedWorld,
+                        effectiveWorldUuid,
+                        effectiveWorldName,
+                        record.blockX(),
+                        record.blockY(),
+                        record.blockZ(),
+                        items,
+                        record.exp(),
+                        record.createdAtMillis(),
+                        record.despawnAtMillis(),
+                        record.markerType(),
+                        record.publicAccess());
+
+                gravesById.put(grave.getId(), grave);
+                gravesByPlayer.computeIfAbsent(grave.getOwner(), ignored -> ConcurrentHashMap.newKeySet())
+                        .add(grave.getId());
+                lastPersistedItemBlobs.put(grave.getId(), record.itemsBlob());
+                indexGraveBlocks(grave);
+
+                teleportCooldown.startCooldown(grave.getId(), grave.getCreatedAtMillis());
+                scheduleAutoRemoval(grave);
+
+                if (resolvedWorld != null) {
+                    createOrUpdateHologram(grave);
+                    createOrUpdateEffects(grave);
+                    if (resolvedWorld.isChunkLoaded(grave.getBlockX() >> 4, grave.getBlockZ() >> 4)) {
+                        scheduleEnsureMarkerBlock(grave);
+                    }
+                }
+
+                restoredCount++;
+            }
+        } catch (SQLException ex) {
+            plugin.getLogger().log(Level.SEVERE, "Failed to load persisted graves from SQLite database", ex);
+        }
+
+        processPendingCleanupsForLoadedChunks();
+
+        if (restoredCount > 0 || expiredOfflineCount > 0 || !pendingBlockCleanups.isEmpty()) {
+            plugin.getLogger().info("Loaded " + restoredCount + " active grave(s) from SQLite ("
+                    + expiredOfflineCount + " expired offline, "
+                    + pendingBlockCleanups.size() + " pending block cleanup(s)).");
+        }
     }
 
     public void reloadSettings() {
         this.graveMarkerType = plugin.getConfigManager().getGraveMarkerType();
         this.teleportCooldown = new GraveTeleportCooldown(
                 plugin.getConfigManager().getGraveTeleportCooldownSeconds() * 1000L);
+        for (Grave activeGrave : gravesById.values()) {
+            this.teleportCooldown.startCooldown(activeGrave.getId(), activeGrave.getCreatedAtMillis());
+        }
         this.graveMarkerMaterial = graveMarkerType.getMaterial();
         this.graveSearchMaxRadius = Math.max(plugin.getConfigManager().getGraveSearchMaxRadius(), 1);
         this.blacklistedWorlds = plugin.getConfigManager().getGraveBlacklistedWorlds();
@@ -189,14 +296,15 @@ public class GraveManager {
                 publicAccess);
 
         gravesById.put(graveId, grave);
-        gravesByPlayer.computeIfAbsent(player.getUniqueId(), ignored -> new LinkedHashSet<>()).add(graveId);
+        gravesByPlayer.computeIfAbsent(player.getUniqueId(), ignored -> ConcurrentHashMap.newKeySet()).add(graveId);
 
         indexGraveBlocks(grave);
+        persistNewGrave(grave);
 
         createOrUpdateHologram(grave);
         createOrUpdateEffects(grave);
         scheduleAutoRemoval(grave);
-        teleportCooldown.startCooldown(grave.getId(), System.currentTimeMillis());
+        teleportCooldown.startCooldown(grave.getId(), grave.getCreatedAtMillis());
 
         return Optional.of(grave);
     }
@@ -269,33 +377,114 @@ public class GraveManager {
                 .toList();
     }
 
+    public boolean isGraveClaiming(UUID graveId) {
+        return graveId != null && claimingGraves.contains(graveId);
+    }
+
     public boolean claimGrave(Player player, Grave grave) {
         if (!canAccessGrave(player, grave)) {
             return false;
         }
 
-        List<ItemStack> rewards = grave.getItems().stream()
-                .filter(Objects::nonNull)
-                .map(ItemStack::clone)
-                .toList();
-        int rewardExp = Math.max(grave.getExp(), 0);
-        Location claimLocation = grave.getLocation().clone().add(0.5D, 0D, 0.5D);
+        UUID graveId = grave.getId();
+        if (!gravesById.containsKey(graveId) || !claimingGraves.add(graveId)) {
+            return false;
+        }
 
-        removeGrave(grave.getId());
-        removeLocatorItems(player, grave.getId());
+        ScheduledTask removalTask = removalTasks.remove(graveId);
+        if (removalTask != null) {
+            removalTask.cancel();
+        }
+        cancelPendingTeleportsForGrave(graveId);
+
+        Location baseLocation = resolveLoadedLocation(grave);
+        Location claimLocation = (baseLocation != null ? baseLocation : grave.getLocation()).clone()
+                .add(0.5D, 0D, 0.5D);
 
         playClaimAnimation(claimLocation);
 
-        if (claimAnimationDelayTicks <= 0L) {
-            deliverClaimRewards(player, claimLocation, rewards, rewardExp);
+        if (claimAnimationDelayTicks <= 0L || claimLocation.getWorld() == null) {
+            finishClaimImmediate(player, grave, claimLocation);
             return true;
         }
 
+        UUID claimerId = player.getUniqueId();
         plugin.getSchedulerAdapter().runAtLocationLater(claimLocation,
-                () -> deliverClaimRewards(player, claimLocation, rewards, rewardExp),
+                () -> finishClaimDelayed(claimerId, graveId, claimLocation),
                 claimAnimationDelayTicks);
 
         return true;
+    }
+
+    private void finishClaimImmediate(Player player, Grave grave, Location claimLocation) {
+        UUID graveId = grave.getId();
+        List<ItemStack> rewards = grave.copyItems();
+        int rewardExp = Math.max(grave.getExp(), 0);
+        UUID ownerId = grave.getOwner();
+
+        removeGrave(graveId);
+        claimingGraves.remove(graveId);
+
+        if (player.isOnline()) {
+            removeLocatorItems(player, graveId);
+            giveItems(player, rewards);
+            if (rewardExp > 0) {
+                player.giveExp(rewardExp);
+            }
+        } else {
+            dropRewardsAtLocation(claimLocation, rewards, rewardExp);
+        }
+
+        if (!player.getUniqueId().equals(ownerId)) {
+            removeLocatorFromOnlinePlayer(ownerId, graveId);
+        }
+    }
+
+    private void finishClaimDelayed(UUID claimerId, UUID graveId, Location claimLocation) {
+        Grave grave = gravesById.get(graveId);
+        if (grave == null) {
+            claimingGraves.remove(graveId);
+            return;
+        }
+
+        List<ItemStack> rewards = grave.copyItems();
+        int rewardExp = Math.max(grave.getExp(), 0);
+        UUID ownerId = grave.getOwner();
+
+        removeGrave(graveId);
+        claimingGraves.remove(graveId);
+
+        Player claimer = Bukkit.getPlayer(claimerId);
+        if (claimer != null && claimer.isOnline()) {
+            plugin.getSchedulerAdapter().runForPlayer(claimer, () -> {
+                if (claimer.isOnline()) {
+                    removeLocatorItems(claimer, graveId);
+                    giveItems(claimer, rewards);
+                    if (rewardExp > 0) {
+                        claimer.giveExp(rewardExp);
+                    }
+                } else {
+                    dropRewardsAtLocation(claimLocation, rewards, rewardExp);
+                }
+            });
+        } else {
+            dropRewardsAtLocation(claimLocation, rewards, rewardExp);
+        }
+
+        if (!claimerId.equals(ownerId)) {
+            removeLocatorFromOnlinePlayer(ownerId, graveId);
+        }
+    }
+
+    private void removeLocatorFromOnlinePlayer(UUID playerId, UUID graveId) {
+        Player onlinePlayer = Bukkit.getPlayer(playerId);
+        if (onlinePlayer != null && onlinePlayer.isOnline()) {
+            plugin.getSchedulerAdapter().runForPlayer(onlinePlayer, () -> {
+                if (onlinePlayer.isOnline()) {
+                    removeLocatorItems(onlinePlayer, graveId);
+                }
+            });
+        }
     }
 
     public boolean canAccessGrave(Player player, Grave grave) {
@@ -475,26 +664,32 @@ public class GraveManager {
         }
     }
 
-    private void deliverClaimRewards(Player player, Location fallbackLocation, List<ItemStack> items, int exp) {
-        if (player.isOnline()) {
-            giveItems(player, items);
-            player.giveExp(exp);
+    private void dropRewardsAtLocation(Location fallbackLocation, List<ItemStack> items, int exp) {
+        if (fallbackLocation == null || fallbackLocation.getWorld() == null) {
             return;
         }
 
-        World world = fallbackLocation.getWorld();
-        if (world == null) {
-            return;
-        }
-
-        for (ItemStack item : items) {
-            if (item != null && item.getType() != Material.AIR) {
-                world.dropItemNaturally(fallbackLocation, item.clone());
+        Runnable dropAction = () -> {
+            World world = fallbackLocation.getWorld();
+            if (world == null) {
+                return;
             }
-        }
 
-        if (exp > 0) {
-            world.spawn(fallbackLocation, ExperienceOrb.class, orb -> orb.setExperience(exp));
+            for (ItemStack item : items) {
+                if (item != null && item.getType() != Material.AIR) {
+                    world.dropItemNaturally(fallbackLocation, item.clone());
+                }
+            }
+
+            if (exp > 0) {
+                world.spawn(fallbackLocation, ExperienceOrb.class, orb -> orb.setExperience(exp));
+            }
+        };
+
+        if (!SchedulerAdapterFactory.isFolia() && Bukkit.isPrimaryThread()) {
+            dropAction.run();
+        } else if (plugin.isEnabled()) {
+            plugin.getSchedulerAdapter().runAtLocation(fallbackLocation, dropAction);
         }
     }
 
@@ -509,7 +704,7 @@ public class GraveManager {
         for (UUID graveId : new HashSet<>(graveIds)) {
             removeGrave(graveId);
             if (onlinePlayer != null && onlinePlayer.isOnline()) {
-                removeLocatorItems(onlinePlayer, graveId);
+                removeLocatorFromOnlinePlayer(playerId, graveId);
             }
         }
     }
@@ -539,10 +734,81 @@ public class GraveManager {
         return Optional.ofNullable(gravesById.get(id));
     }
 
+    public void shutdown() {
+        cancelAllPendingTeleports(false);
+
+        for (Map.Entry<UUID, Inventory> entry : new ArrayList<>(graveChestInventories.entrySet())) {
+            UUID graveId = entry.getKey();
+            Inventory inventory = entry.getValue();
+            Grave grave = gravesById.get(graveId);
+            if (grave != null && grave.getMarkerType() == GraveMarkerType.CHEST) {
+                grave.replaceItemsFromInventory(inventory);
+                if (grave.isEmpty()) {
+                    if (storage != null) {
+                        storage.moveGraveToPendingCleanupAsync(graveId, toPendingBlockCleanup(grave));
+                    }
+                } else {
+                    persistUpdatedGraveItems(grave);
+                }
+            }
+
+            for (HumanEntity viewer : new ArrayList<>(inventory.getViewers())) {
+                try {
+                    viewer.closeInventory();
+                } catch (Exception ignored) {
+                    // Best effort during shutdown/Folia disable.
+                }
+            }
+        }
+        graveChestInventories.clear();
+
+        for (ScheduledTask task : new ArrayList<>(removalTasks.values())) {
+            task.cancel();
+        }
+        removalTasks.clear();
+
+        for (ScheduledTask task : new ArrayList<>(hologramTasks.values())) {
+            task.cancel();
+        }
+        hologramTasks.clear();
+
+        for (ScheduledTask task : new ArrayList<>(particleTasks.values())) {
+            task.cancel();
+        }
+        particleTasks.clear();
+
+        for (UUID graveId : new ArrayList<>(hologramStates.keySet())) {
+            despawnHologramEntities(graveId);
+        }
+        hologramStates.clear();
+
+        gravesById.clear();
+        gravesByPlayer.clear();
+        gravesByBlock.clear();
+        gravesByChunk.clear();
+        pendingBlockCleanups.clear();
+        pendingCleanupsByChunk.clear();
+        claimingGraves.clear();
+        lastPersistedItemBlobs.clear();
+        hologramSpawnRetryAfterMillis.clear();
+        teleportFeedbackGate.clear();
+        if (teleportCooldown != null) {
+            teleportCooldown.clear();
+        }
+
+        if (storage != null) {
+            storage.flush();
+        }
+    }
+
     public void clearAll() {
         cancelAllPendingTeleports(false);
         new HashSet<>(gravesById.keySet()).forEach(this::removeGrave);
         gravesByChunk.clear();
+        pendingBlockCleanups.clear();
+        pendingCleanupsByChunk.clear();
+        claimingGraves.clear();
+        lastPersistedItemBlobs.clear();
         hologramSpawnRetryAfterMillis.clear();
         teleportFeedbackGate.clear();
         if (teleportCooldown != null) {
@@ -570,6 +836,7 @@ public class GraveManager {
 
         grave.replaceItemsFromInventory(inventory);
         if (!grave.isEmpty()) {
+            persistUpdatedGraveItems(grave);
             return;
         }
 
@@ -577,13 +844,14 @@ public class GraveManager {
     }
 
     private Inventory createGraveChestInventory(Grave grave) {
-        int size = Math.min(54, Math.max(9, ((grave.getItems().size() - 1) / 9 + 1) * 9));
+        List<ItemStack> snapshotItems = grave.copyItems();
+        int size = Math.min(54, Math.max(9, ((Math.max(snapshotItems.size(), 1) - 1) / 9 + 1) * 9));
         GraveChestHolder holder = new GraveChestHolder(grave.getId());
         Inventory inventory = Bukkit.createInventory(holder, size);
         holder.setInventory(inventory);
-        for (ItemStack item : grave.getItems()) {
+        for (ItemStack item : snapshotItems) {
             if (item != null && item.getType() != Material.AIR) {
-                inventory.addItem(item.clone());
+                inventory.addItem(item);
             }
         }
         return inventory;
@@ -594,11 +862,7 @@ public class GraveManager {
         UUID graveId = grave.getId();
 
         removeGrave(graveId);
-
-        Player owner = Bukkit.getPlayer(grave.getOwner());
-        if (owner != null && owner.isOnline()) {
-            removeLocatorItems(owner, graveId);
-        }
+        removeLocatorFromOnlinePlayer(grave.getOwner(), graveId);
 
         if (rewardExp > 0) {
             player.giveExp(rewardExp);
@@ -620,20 +884,20 @@ public class GraveManager {
     }
 
     private void removeGrave(UUID graveId) {
-        Grave grave = gravesById.get(graveId);
+        Grave grave = gravesById.remove(graveId);
         if (grave == null) {
             return;
         }
 
         deindexGraveBlocks(grave);
-        gravesById.remove(graveId);
         teleportCooldown.remove(graveId);
+        lastPersistedItemBlobs.remove(graveId);
 
         Set<UUID> ownerGraves = gravesByPlayer.get(grave.getOwner());
         if (ownerGraves != null) {
             ownerGraves.remove(graveId);
             if (ownerGraves.isEmpty()) {
-                gravesByPlayer.remove(grave.getOwner());
+                gravesByPlayer.remove(grave.getOwner(), ownerGraves);
             }
         }
 
@@ -648,23 +912,68 @@ public class GraveManager {
         cancelPendingTeleportsForGrave(graveId);
 
         Location location = resolveLoadedLocation(grave);
-        if (location == null) {
+        boolean chunkLoaded = location != null
+                && location.getWorld() != null
+                && location.getWorld().isChunkLoaded(grave.getBlockX() >> 4, grave.getBlockZ() >> 4);
+
+        if (chunkLoaded) {
+            if (storage != null) {
+                storage.deleteGraveAsync(graveId);
+            }
+            scheduleRemoveMarkerBlock(location, grave.getMarkerType());
             return;
         }
+
+        PendingBlockCleanup cleanup = toPendingBlockCleanup(grave);
+        registerPendingBlockCleanup(cleanup);
+        if (storage != null) {
+            storage.moveGraveToPendingCleanupAsync(graveId, cleanup);
+        }
+    }
+
+    private void scheduleRemoveMarkerBlock(Location location, GraveMarkerType markerType) {
+        if (location == null || location.getWorld() == null) {
+            return;
+        }
+
+        if (!SchedulerAdapterFactory.isFolia() && Bukkit.isPrimaryThread()) {
+            removeMarkerBlockNow(location, markerType, false);
+            return;
+        }
+
+        if (plugin.isEnabled()) {
+            plugin.getSchedulerAdapter().runAtLocation(location,
+                    () -> removeMarkerBlockNow(location, markerType, false));
+        }
+    }
+
+    private void removeMarkerBlockNow(Location location, GraveMarkerType markerType, boolean requireEmptyChest) {
+        if (location == null || location.getWorld() == null) {
+            return;
+        }
+
         Block block = location.getBlock();
-        Material markerMaterial = grave.getMarkerType().getMaterial();
         try {
-            if (block.getType() == markerMaterial
-                    || (markerMaterial == Material.PLAYER_HEAD && block.getType() == Material.PLAYER_WALL_HEAD)) {
-                if (block.getState() instanceof Container container) {
-                    container.getInventory().clear();
-                    container.update(true, false);
-                }
-                block.setType(Material.AIR, false);
+            if (!isExpectedMarkerBlock(block, markerType)) {
+                return;
             }
+            if (block.getState() instanceof Container container) {
+                if (requireEmptyChest && !container.getInventory().isEmpty()) {
+                    return;
+                }
+                container.getInventory().clear();
+                container.update(true, false);
+            }
+            block.setType(Material.AIR, false);
         } catch (Exception e) {
             plugin.getLogger().fine("Could not remove grave marker block: " + e.getMessage());
         }
+    }
+
+    private boolean isExpectedMarkerBlock(Block block, GraveMarkerType markerType) {
+        Material markerMaterial = markerType.getMaterial();
+        return block.getType() == markerMaterial
+                || (markerMaterial == Material.PLAYER_HEAD && block.getType() == Material.PLAYER_WALL_HEAD);
     }
 
     private void closeAndRemoveChestInventory(UUID graveId) {
@@ -692,22 +1001,45 @@ public class GraveManager {
     }
 
     private void scheduleAutoRemoval(Grave grave) {
+        UUID graveId = grave.getId();
+        ScheduledTask existing = removalTasks.remove(graveId);
+        if (existing != null) {
+            existing.cancel();
+        }
+
         long ticks = Math.max((grave.getDespawnAtMillis() - System.currentTimeMillis()) / 50L, 1L);
-        ScheduledTask task = plugin.getSchedulerAdapter().runAtLocationLater(grave.getLocation(), () -> {
-            removeGrave(grave.getId());
-            Player owner = Bukkit.getPlayer(grave.getOwner());
-            if (owner != null && owner.isOnline()) {
+        ScheduledTask task = plugin.getSchedulerAdapter().runLater(() -> expireGrave(graveId), ticks);
+        removalTasks.put(graveId, task);
+    }
+
+    private void expireGrave(UUID graveId) {
+        Grave grave = gravesById.get(graveId);
+        if (grave == null || claimingGraves.contains(graveId)) {
+            return;
+        }
+
+        removeGrave(graveId);
+        Player owner = Bukkit.getPlayer(grave.getOwner());
+        if (owner != null && owner.isOnline()) {
+            plugin.getSchedulerAdapter().runForPlayer(owner, () -> {
+                if (!owner.isOnline()) {
+                    return;
+                }
                 owner.sendMessage(MessageUtils.getColoredMessage(
                         plugin.getConfigManager().getPrefix() + plugin.getConfigManager().getMsgGraveExpired()));
-                removeLocatorItems(owner, grave.getId());
-            }
-        }, ticks);
-
-        removalTasks.put(grave.getId(), task);
+                removeLocatorItems(owner, graveId);
+            });
+        }
     }
 
     public void handleChunkLoaded(Chunk chunk) {
-        if (chunk == null || !hologramEnabled || hologramLines.isEmpty() || gravesByChunk.isEmpty()) {
+        if (chunk == null) {
+            return;
+        }
+
+        processPendingCleanupsInChunk(chunk);
+
+        if (gravesByChunk.isEmpty()) {
             return;
         }
 
@@ -718,7 +1050,11 @@ public class GraveManager {
 
         for (UUID graveId : graveIds) {
             Grave grave = gravesById.get(graveId);
-            if (grave != null) {
+            if (grave == null) {
+                continue;
+            }
+            scheduleEnsureMarkerBlock(grave);
+            if (hologramEnabled && !hologramLines.isEmpty()) {
                 ensureHologram(grave);
             }
         }
@@ -740,7 +1076,14 @@ public class GraveManager {
     }
 
     public void handleWorldLoaded(World world) {
-        if (world == null || !hologramEnabled || hologramLines.isEmpty() || gravesByChunk.isEmpty()) {
+        if (world == null) {
+            return;
+        }
+
+        reindexNullWorldEntries(world);
+        processPendingCleanupsInWorld(world);
+
+        if (gravesByChunk.isEmpty()) {
             return;
         }
 
@@ -751,9 +1094,16 @@ public class GraveManager {
 
         for (UUID graveId : graveIds) {
             Grave grave = gravesById.get(graveId);
-            if (grave != null) {
+            if (grave == null) {
+                continue;
+            }
+            if (world.isChunkLoaded(grave.getBlockX() >> 4, grave.getBlockZ() >> 4)) {
+                scheduleEnsureMarkerBlock(grave);
+            }
+            if (hologramEnabled && !hologramLines.isEmpty()) {
                 ensureHologram(grave);
             }
+            ensureEffects(grave);
         }
     }
 
@@ -769,6 +1119,7 @@ public class GraveManager {
 
         for (UUID graveId : graveIds) {
             removeHologram(graveId);
+            removeEffects(graveId);
         }
     }
 
@@ -792,6 +1143,16 @@ public class GraveManager {
         }
 
         for (Grave grave : gravesById.values()) {
+            createOrUpdateEffects(grave);
+        }
+    }
+
+    private void ensureEffects(Grave grave) {
+        if (!effectsEnabled || !grave.getMarkerType().supportsEffects()) {
+            return;
+        }
+
+        if (!particleTasks.containsKey(grave.getId())) {
             createOrUpdateEffects(grave);
         }
     }
@@ -1113,7 +1474,7 @@ public class GraveManager {
         }
 
         Location loc = grave.getLocation();
-        String worldName = loc.getWorld() != null ? loc.getWorld().getName() : "unknown";
+        String worldName = grave.getDisplayWorldName();
 
         meta.displayName(MessageUtils.getColoredItemComponent(plugin.getConfigManager().getMsgLocatorItemName()));
 
@@ -1213,6 +1574,247 @@ public class GraveManager {
         return block.getType() == graveMarkerMaterial;
     }
 
+    @SuppressWarnings("deprecation")
+    private void placeRestoredMarkerBlock(Grave grave, Block block) {
+        Material targetMaterial = grave.getMarkerType().getMaterial();
+        block.setType(targetMaterial, false);
+
+        if (grave.getMarkerType() == GraveMarkerType.HEAD && block.getState() instanceof Skull skull) {
+            try {
+                PlayerProfile profile = (grave.getOwnerName() != null && !grave.getOwnerName().isBlank())
+                        ? Bukkit.createProfile(grave.getOwner(), grave.getOwnerName())
+                        : Bukkit.createProfile(grave.getOwner());
+                skull.setPlayerProfile(profile);
+                skull.update(true, false);
+            } catch (Exception ex) {
+                plugin.getLogger().fine("Could not restore skull profile for grave " + grave.getId()
+                        + ": " + ex.getMessage());
+            }
+        }
+    }
+
+    private void scheduleEnsureMarkerBlock(Grave grave) {
+        Location liveLocation = resolveLoadedLocation(grave);
+        if (liveLocation == null || !plugin.isEnabled()) {
+            return;
+        }
+
+        UUID graveId = grave.getId();
+        plugin.getSchedulerAdapter().runAtLocation(liveLocation, () -> ensureMarkerBlock(graveId));
+    }
+
+    private void ensureMarkerBlock(UUID graveId) {
+        Grave grave = gravesById.get(graveId);
+        if (grave == null || claimingGraves.contains(graveId)) {
+            return;
+        }
+
+        Location liveLocation = resolveLoadedLocation(grave);
+        if (liveLocation == null || liveLocation.getWorld() == null) {
+            return;
+        }
+
+        World world = liveLocation.getWorld();
+        if (!world.isChunkLoaded(grave.getBlockX() >> 4, grave.getBlockZ() >> 4)) {
+            return;
+        }
+
+        Block block = world.getBlockAt(grave.getBlockX(), grave.getBlockY(), grave.getBlockZ());
+        if (isExpectedMarkerBlock(block, grave.getMarkerType())) {
+            return;
+        }
+
+        if (!isMarkerReplaceable(block.getType())) {
+            return;
+        }
+
+        placeRestoredMarkerBlock(grave, block);
+    }
+
+    private void persistNewGrave(Grave grave) {
+        if (storage == null) {
+            return;
+        }
+
+        byte[] itemsBlob = GraveItemSerializer.serialize(grave.copyItems());
+        lastPersistedItemBlobs.put(grave.getId(), itemsBlob);
+        storage.saveGraveAsync(toStoredGraveRecord(grave, itemsBlob));
+    }
+
+    private void persistUpdatedGraveItems(Grave grave) {
+        if (storage == null) {
+            return;
+        }
+
+        byte[] itemsBlob = GraveItemSerializer.serialize(grave.copyItems());
+        byte[] previous = lastPersistedItemBlobs.get(grave.getId());
+        if (previous != null && Arrays.equals(previous, itemsBlob)) {
+            return;
+        }
+
+        lastPersistedItemBlobs.put(grave.getId(), itemsBlob);
+        storage.updateGraveItemsAsync(grave.getId(), itemsBlob);
+    }
+
+    private StoredGraveRecord toStoredGraveRecord(Grave grave, byte[] itemsBlob) {
+        return new StoredGraveRecord(
+                grave.getId(),
+                grave.getOwner(),
+                grave.getOwnerName(),
+                grave.getOwnerLevel(),
+                grave.getKillerName(),
+                grave.getWorldId(),
+                grave.getWorldName() != null ? grave.getWorldName() : grave.getDisplayWorldName(),
+                grave.getBlockX(),
+                grave.getBlockY(),
+                grave.getBlockZ(),
+                itemsBlob,
+                grave.getExp(),
+                grave.getCreatedAtMillis(),
+                grave.getDespawnAtMillis(),
+                grave.getMarkerType(),
+                grave.isPublicAccess());
+    }
+
+    private PendingBlockCleanup toPendingBlockCleanup(Grave grave) {
+        return new PendingBlockCleanup(
+                grave.getId(),
+                grave.getWorldId(),
+                grave.getWorldName() != null ? grave.getWorldName() : grave.getDisplayWorldName(),
+                grave.getBlockX(),
+                grave.getBlockY(),
+                grave.getBlockZ(),
+                grave.getMarkerType());
+    }
+
+    private void registerPendingBlockCleanup(PendingBlockCleanup cleanup) {
+        pendingBlockCleanups.put(cleanup.graveId(), cleanup);
+        UUID worldUuid = cleanup.worldUuid();
+        if (worldUuid == null && cleanup.worldName() != null && !cleanup.worldName().isBlank()) {
+            World world = Bukkit.getWorld(cleanup.worldName());
+            if (world != null) {
+                worldUuid = world.getUID();
+            }
+        }
+        if (worldUuid != null) {
+            pendingCleanupsByChunk.index(cleanup.graveId(), worldUuid, cleanup.blockX(), cleanup.blockZ());
+        }
+    }
+
+    private void processPendingCleanupsForLoadedChunks() {
+        if (pendingBlockCleanups.isEmpty()) {
+            return;
+        }
+
+        for (PendingBlockCleanup cleanup : new ArrayList<>(pendingBlockCleanups.values())) {
+            World world = resolveWorld(cleanup.worldUuid(), cleanup.worldName());
+            if (world != null && world.isChunkLoaded(cleanup.blockX() >> 4, cleanup.blockZ() >> 4)) {
+                schedulePendingBlockCleanup(world, cleanup);
+            }
+        }
+    }
+
+    private void processPendingCleanupsInWorld(World world) {
+        if (pendingBlockCleanups.isEmpty()) {
+            return;
+        }
+
+        Set<UUID> cleanupIds = pendingCleanupsByChunk.getGravesInWorld(world.getUID());
+        for (UUID cleanupId : cleanupIds) {
+            PendingBlockCleanup cleanup = pendingBlockCleanups.get(cleanupId);
+            if (cleanup != null && world.isChunkLoaded(cleanup.blockX() >> 4, cleanup.blockZ() >> 4)) {
+                schedulePendingBlockCleanup(world, cleanup);
+            }
+        }
+    }
+
+    private void processPendingCleanupsInChunk(Chunk chunk) {
+        if (pendingBlockCleanups.isEmpty()) {
+            return;
+        }
+
+        Set<UUID> cleanupIds = pendingCleanupsByChunk.getGravesInChunk(
+                chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
+        if (cleanupIds.isEmpty()) {
+            return;
+        }
+
+        for (UUID cleanupId : cleanupIds) {
+            PendingBlockCleanup cleanup = pendingBlockCleanups.get(cleanupId);
+            if (cleanup != null) {
+                schedulePendingBlockCleanup(chunk.getWorld(), cleanup);
+            }
+        }
+    }
+
+    private void schedulePendingBlockCleanup(World world, PendingBlockCleanup cleanup) {
+        if (!plugin.isEnabled()) {
+            return;
+        }
+
+        Location location = new Location(world, cleanup.blockX(), cleanup.blockY(), cleanup.blockZ());
+        plugin.getSchedulerAdapter().runAtLocation(location,
+                () -> executePendingBlockCleanup(world, cleanup.graveId()));
+    }
+
+    private void executePendingBlockCleanup(World world, UUID graveId) {
+        PendingBlockCleanup cleanup = pendingBlockCleanups.remove(graveId);
+        if (cleanup == null) {
+            return;
+        }
+        pendingCleanupsByChunk.remove(graveId);
+
+        if (!world.isChunkLoaded(cleanup.blockX() >> 4, cleanup.blockZ() >> 4)) {
+            registerPendingBlockCleanup(cleanup);
+            return;
+        }
+
+        GraveBlockKey key = new GraveBlockKey(world.getUID(), cleanup.blockX(), cleanup.blockY(), cleanup.blockZ());
+        if (!gravesByBlock.containsKey(key)) {
+            Location location = new Location(world, cleanup.blockX(), cleanup.blockY(), cleanup.blockZ());
+            removeMarkerBlockNow(location, cleanup.markerType(), true);
+        }
+
+        if (storage != null) {
+            storage.deletePendingBlockCleanupAsync(graveId);
+        }
+    }
+
+    private void reindexNullWorldEntries(World world) {
+        for (Grave grave : gravesById.values()) {
+            if (grave.getWorldId() == null
+                    && grave.getWorldName() != null
+                    && grave.getWorldName().equalsIgnoreCase(world.getName())) {
+                GraveBlockKey key = new GraveBlockKey(
+                        world.getUID(), grave.getBlockX(), grave.getBlockY(), grave.getBlockZ());
+                gravesByBlock.put(key, grave);
+                gravesByChunk.index(grave.getId(), world.getUID(), grave.getBlockX(), grave.getBlockZ());
+            }
+        }
+
+        for (PendingBlockCleanup cleanup : pendingBlockCleanups.values()) {
+            if (cleanup.worldUuid() == null
+                    && cleanup.worldName() != null
+                    && cleanup.worldName().equalsIgnoreCase(world.getName())) {
+                pendingCleanupsByChunk.index(
+                        cleanup.graveId(), world.getUID(), cleanup.blockX(), cleanup.blockZ());
+            }
+        }
+    }
+
+    private World resolveWorld(UUID worldUuid, String worldName) {
+        if (worldUuid != null) {
+            World byId = Bukkit.getWorld(worldUuid);
+            if (byId != null) {
+                return byId;
+            }
+        }
+        if (worldName != null && !worldName.isBlank()) {
+            return Bukkit.getWorld(worldName);
+        }
+        return null;
+    }
+
     public Material getGraveMarkerMaterial() {
         return graveMarkerMaterial;
     }
@@ -1280,26 +1882,28 @@ public class GraveManager {
 
     private void deindexGraveBlocks(Grave grave) {
         GraveBlockKey key = toBlockKey(grave);
-        if (key != null) {
-            gravesByBlock.remove(key);
+        if (key == null || !gravesByBlock.remove(key, grave)) {
+            gravesByBlock.values().removeIf(existing -> existing.getId().equals(grave.getId()));
         }
         gravesByChunk.remove(grave.getId());
     }
 
     private GraveBlockKey toBlockKey(Grave grave) {
-        Location location = grave.getLocation();
         UUID worldId = grave.getWorldId();
-        if (worldId == null && location.getWorld() != null) {
-            worldId = location.getWorld().getUID();
+        if (worldId == null) {
+            World resolvedWorld = resolveLoadedWorld(grave);
+            if (resolvedWorld != null) {
+                worldId = resolvedWorld.getUID();
+            }
         }
         if (worldId == null) {
             return null;
         }
         return new GraveBlockKey(
                 worldId,
-                location.getBlockX(),
-                location.getBlockY(),
-                location.getBlockZ());
+                grave.getBlockX(),
+                grave.getBlockY(),
+                grave.getBlockZ());
     }
 
     private GraveBlockKey toBlockKey(Location location) {

@@ -13,6 +13,7 @@ import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -487,7 +488,7 @@ public class GraveListener implements Listener {
             return true;
         }
 
-        if (cancelledByAnotherPlugin) {
+        if (cancelledByAnotherPlugin || plugin.getGraveManager().isGraveClaiming(grave.getId())) {
             return true;
         }
 
@@ -523,7 +524,7 @@ public class GraveListener implements Listener {
             return;
         }
 
-        if (cancelledByAnotherPlugin) {
+        if (cancelledByAnotherPlugin || plugin.getGraveManager().isGraveClaiming(grave.getId())) {
             return;
         }
 
@@ -617,6 +618,18 @@ public class GraveListener implements Listener {
         }
 
         event.setCancelled(true);
+    }
+
+    @EventHandler
+    public void onGraveChestClose(InventoryCloseEvent event) {
+        Inventory topInventory = event.getView().getTopInventory();
+        if (!(topInventory.getHolder(false) instanceof GraveChestHolder holder)) {
+            return;
+        }
+
+        if (event.getPlayer() instanceof Player player) {
+            plugin.getGraveManager().syncGraveChestInventory(player, holder.getGraveId(), topInventory);
+        }
     }
 
     @EventHandler(ignoreCancelled = true)

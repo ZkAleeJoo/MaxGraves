@@ -16,6 +16,10 @@ general:
   bstats: true
   prefix: "&#8A2BE2&lMaxGraves &8» "
 
+storage:
+  #Relative path inside plugins/MaxGraves/ for the SQLite database storing active graves
+  sqlite-file: "data/graves.db"
+
 grave:
   #Time in seconds before the tomb disappears (3600 = 1 hour)
   despawn-time: 3600

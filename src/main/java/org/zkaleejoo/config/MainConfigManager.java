@@ -26,6 +26,7 @@ public class MainConfigManager {
     private String prefix;
     private boolean updateCheckEnabled;
     private boolean bStatsEnabled;
+    private String storageSqliteFile;
     private int graveDespawnTime;
     private boolean createOnDeath;
     private int graveTeleportCooldownSeconds;
@@ -145,6 +146,10 @@ public class MainConfigManager {
         prefix = config.getString("general.prefix", "&#8A2BE2&lMaxGraves &8» ");
         updateCheckEnabled = config.getBoolean("general.update-check", true);
         bStatsEnabled = config.getBoolean("general.bstats", true);
+        String configuredSqliteFile = config.getString("storage.sqlite-file", "data/graves.db");
+        storageSqliteFile = (configuredSqliteFile == null || configuredSqliteFile.isBlank())
+                ? "data/graves.db"
+                : configuredSqliteFile.trim();
         graveDespawnTime = config.getInt("grave.despawn-time", 3600);
         graveSearchMaxRadius = Math.max(config.getInt("grave.search-max-radius", 6), 1);
         debugDeathEvents = config.getBoolean("grave.debug-death-events", false);
@@ -393,6 +398,10 @@ public class MainConfigManager {
 
     public boolean isBStatsEnabled() {
         return bStatsEnabled;
+    }
+
+    public String getStorageSqliteFile() {
+        return storageSqliteFile;
     }
 
     public int getGraveDespawnTime() {
